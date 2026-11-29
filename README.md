@@ -6,21 +6,22 @@ When you remove unwanted subtitle streams (like foreign languages) from an MKV u
 
 ## Features
 
-- Parses `.ass` / `.ssa` tracks for font names on `Style` lines (`[V4 Styles]` and `[V4+ Styles]`) and for inline `\fn` overrides in `[Events]`. A leading `@` marks vertical text and is not part of the font name.
+- Parses `.ass` / `.ssa` tracks for font names on `Style` lines (`[V4 Styles]`, `[V4+ Styles]` and `[V4++ Styles]`) and for inline `\fn` overrides inside `{...}` blocks in `[Events]`. A leading `@` marks vertical text and is not part of the font name.
 - Reads every face inside `.ttf`, `.otf`, and `.ttc` files with fontTools. The whole file is kept when any face is used.
 - Matches family, subfamily, typographic family plus subfamily, full name, PostScript name, and variable-font named instances, using every language stored in the name table. `Bahnschrift Condensed` matches a later face in a collection, and a variable font whose named style is `Condensed`.
 - Ignores case, spaces, hyphens, and underscores, so `Bahnschrift Condensed`, `BahnschriftCondensed`, and `Bahnschrift-Condensed` are the same name. Cryptic filenames such as `arialbd.ED3587CD.ttf` are matched from the name table, not from the file name alone.
 - Drops a later attachment when its bytes are identical to one already kept (`CENTURY.TTF` and `Century.TTF`). Two files whose names differ only by case but whose contents differ, such as `Inkfree.ttf` and `InkFree.ttf`, are both kept and reported.
 - Keeps a font, and prints a warning, when the file cannot be read.
-- Leaves non-font attachments in place, such as cover images.
+- Leaves non-font attachments in place, such as cover images. Kept attachments are copied straight from the source, so their names, MIME types, descriptions, and UIDs do not change.
 - Leaves tracks, default flags, chapters, the title, and track names unchanged, including an empty title and blank track names.
-- Moves the originals to `original/` and writes cleaned files to `finished/`. If no font is removed, the file is copied unchanged.
+- Remuxes every file into `finished/` and moves the original to `original/`, even when no font is removed. `finished/` then holds the whole batch, and the remux also refreshes the track statistics tags (for example the element count MediaInfo shows).
+- Moves a file that cannot be processed into `failed/` and continues with the next one.
 
 ## Prerequisites
 
 Ensure the following tools and libraries are installed and accessible in your system's PATH:
 
-1. **Python 3.x**
+1. **Python 3.8+**
 2. **MKVToolNix** (specifically `mkvmerge` and `mkvextract`)
 3. **fonttools** (Python library)
 
@@ -40,35 +41,50 @@ sudo pacman -S python-fonttools
 
 ## Usage
 
-Run the script from the directory that contains the `.mkv` files. You can also put the script on your `PATH` and run it from that directory.
+Run the script from the directory that contains the `.mkv` files, or pass files and folders to it. You can also put the script on your `PATH`.
 
 ```bash
 python subtitle_fonts_cleaner.py --help
 python subtitle_fonts_cleaner.py --dry-run
 python subtitle_fonts_cleaner.py
+python subtitle_fonts_cleaner.py "Episode 01.mkv" /path/to/season2/
+python subtitle_fonts_cleaner.py --dry-run --verbose "Episode 01.mkv"
 ```
 
-`--help` prints the usage text and exits.
+| Option | Description |
+| --- | --- |
+| `PATH ...` | MKV files or folders to process. Default: the current folder. Folders are not searched recursively. |
+| `-n`, `--dry-run` | Print `KEEP` or `REMOVE` for every font attachment, with the reason, and list every requested font that matched nothing. Nothing is written or moved, and no folders are created. |
+| `-v`, `--verbose` | Also list the internal names read from each embedded font. |
+| `-h`, `--help` | Print the usage text and exit. |
 
-`--dry-run` prints `KEEP` or `REMOVE` for every font attachment, with the reason, and lists every requested font that matched nothing. It does not write or move files, and it does not create `original/` or `finished/`.
-
-This is the main script and the intended workflow for batch cleanup.
+The script exits with code `1` if any file failed, so it can be used from other scripts.
 
 ### Folder structure
 
-A real run uses these folders in the working directory:
+A real run creates these folders next to the processed `.mkv` files:
 
-- `temp_subs_fonts/` — scratch space while attachments are inspected. The script removes it at the end of the run when the folder is empty.
 - `original/` — the unmodified `.mkv` files, moved here after a successful clean.
 - `finished/` — the cleaned `.mkv` files: the original tracks, chapters, and non-font attachments, plus only the fonts the subtitles use.
+- `failed/` — only created when a file could not be processed. The file is moved here unmodified; the error is printed for that file and the summary at the end lists every failed file.
+
+Scratch files (extracted subtitles and fonts) go to the system temp folder and are removed automatically.
+
+A backup in `original/` is never overwritten: if `original/` already holds a file with the same name, that file moves to `failed/` instead.
+
+### Stopping and resuming a batch
+
+Press `Ctrl+C` to stop a run. The file being remuxed stays where it was and its half-written output is deleted. Run the script again to continue: processed files are already in `original/`, failed ones in `failed/`, so only the remaining files are processed.
 
 ### Sample dry-run
 
 ```text
-Processing: Example Episode 01.mkv
-  ASS/SSA tracks: 1
+Scanning: Example Episode 01.mkv
+  ASS/SSA tracks: 2
+    Track 2 – Signs [eng]: 2 font(s) referenced
+    Track 3 [ger]: 1 font(s) referenced
   Font attachments: 5
-  Requested fonts (2): Bahnschrift Condensed, Century
+  Requested fonts (3): Bahnschrift Condensed, Century, Not Embedded
   KEEP   1 BahnschriftCondensed.ttc - matches requested font "Bahnschrift Condensed"
   KEEP   2 BahnschriftCondensed-VariableCollection.ttc - matches requested font "Bahnschrift Condensed"
   KEEP   3 CENTURY.TTF - matches requested font "Century"
@@ -80,87 +96,19 @@ Processing: Example Episode 01.mkv
   Dry run: no files were written or moved.
 ```
 
-## Supplemental script: font scanner (read-only)
-
-This repository also includes `subtitle_fonts_scanner.py`, a companion script for inspection and reporting.
-
-Use the cleaner's `--dry-run` to preview a whole folder. Use the scanner when you want a per-track report for one file. The scanner uses the same font matching as the cleaner: every face, variable-font named instances, and names compared without case, spaces, hyphens, or underscores. It does not modify files and does not create output folders.
-
-### What the scanner reports
-
-- How many ASS/SSA tracks and font attachments the file contains. Non-font attachments, such as cover images, are left out of the report.
-- The fonts each track requests, spelled the way the subtitle writes them. A leading `@` stays in this list.
-- `[OK]` when a requested font matches an embedded file, and `[MISSING]` when it does not.
-- Each readable font file, followed by up to six internal names.
-- `[USED]` when a face or the file name matches a request. The covers line drops a leading `@`.
-- `[EXTRA]` when no subtitle uses that file. These files are listed again as unused embeddings.
-- `[DUPLICATE]` when the bytes match an earlier file that is kept. The cleaner would remove this copy.
-- `[KEPT]` when the file could not be read. The cleaner would keep it, and it does not satisfy a request.
-- `Fonts: keep N, remove M`, the same counts the cleaner would use.
-- A warning when two file names differ only by case but the contents differ, and when a matched file could not be read in full.
-
-### Scanner usage
-
-Run it against a single MKV file:
-
-```bash
-python subtitle_fonts_scanner.py "input.mkv"
-# If in your PATH, simply execute: subtitle_fonts_scanner.py "input.mkv"
-```
-
-### Sample output
+With `--verbose`, each font line is followed by the internal names read from that file:
 
 ```text
-Scanning: Example Episode 01.mkv
-──────────────────────────────────────────────────────────────────────
-  ASS/SSA subtitle tracks : 2
-  Font attachments        : 6
-
-  ASS tracks parsed:
-    Track 2 – Signs [eng]: 3 font(s) referenced
-    Track 3 [ger]: 1 font(s) referenced
-
-  FONTS NEEDED BY SUBTITLES  (4 total)
-  ──────────────────────────────────────────────────────────────────────
-    [OK]  Bahnschrift Condensed
-    [OK]  Century
-    [MISSING]  Not Embedded
-    [OK]  @Vertical Gothic
-
-  FONTS EMBEDDED IN MKV  (6 file(s))
-  ──────────────────────────────────────────────────────────────────────
-    [USED]       BahnschriftCondensed.ttc  →  covers: Bahnschrift Condensed
-               internal name: Bahnschrift
-               internal name: Condensed
-    [USED]       CENTURY.TTF  →  covers: Century
-               internal name: Century
-    [DUPLICATE]  Century.TTF
-               duplicate of "CENTURY.TTF" (identical content)
-               internal name: Century
-    [EXTRA]      Comic.ttf
-               internal name: Comic Sans MS
-    [USED]       Vertical.otf  →  covers: Vertical Gothic
-               internal name: Vertical Gothic
-    [KEPT]       broken.ttf
-               WARNING: could not read font (Not a TrueType or OpenType font (not enough data)); keeping it
-
-  MISSING FONTS  (1 font(s) not embedded)
-  ──────────────────────────────────────────────────────────────────────
-    ✘  Not Embedded
-
-  EXTRA / UNUSED EMBEDDINGS  (1 file(s) not needed by any subtitle)
-  ──────────────────────────────────────────────────────────────────────
-    ⚠  Comic.ttf
-
-  Fonts: keep 4, remove 2
+  REMOVE 5 Comic.ttf - not used by any subtitle
+           internal name: Comic Sans MS
 ```
 
 ### Typical workflow
 
-1. Run `subtitle_fonts_cleaner.py --dry-run` in the episode folder to see which fonts would be kept or removed.
-2. Optionally run `subtitle_fonts_scanner.py` on one file for a per-track report.
-3. Run `subtitle_fonts_cleaner.py` to process every MKV in the working directory.
-4. Optionally run the scanner again on a file in `finished/` to verify the result.
+1. Run `subtitle_fonts_cleaner.py --dry-run` in the episode folder to see which fonts would be kept or removed. Add `--verbose` and a file name for a closer look at one file.
+2. Run `subtitle_fonts_cleaner.py` to process every MKV in the folder.
+3. Check `failed/`, if it was created, and the summary at the end of the run.
+4. Optionally run `--dry-run` on a file in `finished/` to verify the result.
 
 ## License
 

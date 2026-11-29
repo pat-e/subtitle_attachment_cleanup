@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Remove unused font attachments from every MKV in the current directory.
+"""Remove unused font attachments from MKV files.
 
 The script reads each ASS/SSA subtitle track, works out which fonts it asks
 for, and writes a new MKV that keeps only those fonts. Matching covers every
 face in a .ttf, .otf, or .ttc, including variable-font named instances.
+
+Every file is remuxed into finished/, even when no font is removed, and the
+original moves into original/. A file that cannot be processed moves into
+failed/, so a re-run after an interrupted batch continues with the rest.
+--dry-run only prints the report.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,7 +35,13 @@ _NAME_IDS = (1, 2, 4, 6, 16, 17)
 _FONT_MIME_TOKENS = ("font", "truetype", "opentype", "sfnt")
 _FONT_EXTENSIONS = {".ttf", ".otf", ".ttc", ".otc", ".tte", ".dfont", ".woff", ".woff2"}
 _FN_TAG = re.compile(r"\\fn([^\\}]+)")
-_STYLE_SECTIONS = {"[v4+ styles]", "[v4 styles]"}
+_OVERRIDE_BLOCK = re.compile(r"\{([^}]*)\}")
+_STYLE_SECTIONS = {"[v4+ styles]", "[v4 styles]", "[v4++ styles]"}
+_DISPLAY_NAME_IDS = (1, 4, 16)
+
+ORIGINAL_DIR = "original"
+FINISHED_DIR = "finished"
+FAILED_DIR = "failed"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -38,23 +50,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description=(
             "Remove font attachments that no ASS/SSA subtitle uses.\n"
             "\n"
-            "Run this in a folder of MKV files. For each file it reads every\n"
-            "ASS/SSA track, keeps the attached fonts those tracks request, and\n"
-            "drops the rest. Non-font attachments stay. Tracks, default flags,\n"
-            "chapters, the title, and track names are left as they are.\n"
+            "For each MKV it reads every ASS/SSA track, keeps the attached\n"
+            "fonts those tracks request, and drops the rest. Non-font\n"
+            "attachments stay. Tracks, default flags, chapters, the title,\n"
+            "and track names are left as they are.\n"
             "\n"
-            "Originals move into original/ and cleaned files are written to\n"
-            "finished/. When a font cannot be identified it is kept."
+            "Every file is remuxed into finished/, even when no font is\n"
+            "removed, and the original moves into original/. A file that\n"
+            "cannot be processed moves into failed/. These folders are\n"
+            "created next to each MKV. When a font cannot be identified it\n"
+            "is kept."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
+        "paths",
+        nargs="*",
+        type=Path,
+        default=[Path.cwd()],
+        metavar="PATH",
+        help=(
+            "MKV files or folders to process (default: the current folder). "
+            "Folders are not searched recursively."
+        ),
+    )
+    parser.add_argument(
+        "-n",
         "--dry-run",
         action="store_true",
         help=(
             "Print keep or remove for each font, list requested fonts that "
             "matched nothing, and do not write or move any files."
         ),
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Also list the internal names read from each embedded font.",
     )
     return parser.parse_args(argv)
 
@@ -114,10 +147,13 @@ def read_ass_font_names(ass_path: Path) -> set[str]:
                 if len(columns) > fontname_idx and columns[fontname_idx]:
                     fonts.add(columns[fontname_idx])
         elif in_events:
-            for match in _FN_TAG.findall(line):
-                name = match.strip()
-                if name:
-                    fonts.add(name)
+            # Override tags only work inside {...}; a \fn in the plain text
+            # is shown literally and requests no font.
+            for block in _OVERRIDE_BLOCK.findall(line):
+                for match in _FN_TAG.findall(block):
+                    name = match.strip()
+                    if name:
+                        fonts.add(name)
     return fonts
 
 
@@ -199,9 +235,30 @@ def face_match_names(font) -> set[str]:
     return {name for name in names if name.strip()}
 
 
+def _remember(names: list[str], seen: set[str], text: str) -> None:
+    if text not in seen:
+        seen.add(text)
+        names.append(text)
+
+
+def face_display_names(font) -> list[str]:
+    """Family, full, and typographic names, plus variable-font instance styles."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for name_id in _DISPLAY_NAME_IDS:
+        for text in _name_strings(font, name_id):
+            _remember(found, seen, text)
+    if "fvar" in font:
+        for instance in font["fvar"].instances:
+            for style in _name_strings(font, instance.subfamilyNameID):
+                _remember(found, seen, style)
+    return found
+
+
 @dataclass
 class FontRead:
     names: set[str]
+    display_names: list[str] = field(default_factory=list)
     partial_error: str | None = None
 
 
@@ -229,17 +286,21 @@ def collect_font_names(path: Path) -> FontRead:
         if not faces:
             raise RuntimeError("no faces in font file")
         names: set[str] = set()
+        display: list[str] = []
+        seen_display: set[str] = set()
         failures: list[str] = []
         for index, face in enumerate(faces):
             try:
                 names.update(face_match_names(face))
+                for text in face_display_names(face):
+                    _remember(display, seen_display, text)
             except Exception as exc:
                 failures.append(f"face {index}: {short_error(exc)}")
         if not names:
             detail = "; ".join(failures) if failures else "no readable font names"
             raise RuntimeError(detail)
         partial = "; ".join(failures) if failures else None
-        return FontRead(names=names, partial_error=partial)
+        return FontRead(names=names, display_names=display, partial_error=partial)
     finally:
         close = getattr(opener, "close", None)
         if close is not None:
@@ -278,11 +339,6 @@ def is_font_attachment(attachment: dict) -> bool:
     return suffix in _FONT_EXTENSIONS
 
 
-def safe_filename(name: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in " .-_" else "_" for ch in name).strip()
-    return cleaned or "attachment"
-
-
 def mkv_option_value(value: str) -> str:
     """A value that starts with @ would be read as an mkvmerge options file."""
     if value.startswith("@"):
@@ -296,6 +352,7 @@ class FontInfo:
     attachment_id: int
     order: int
     names: set[str] = field(default_factory=set)
+    display_names: list[str] = field(default_factory=list)
     content_hash: str | None = None
     problem: str | None = None
     partial_error: str | None = None
@@ -502,15 +559,35 @@ def run_tool(command: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def tool_error(result: subprocess.CompletedProcess[str], default: str) -> str:
+    """The last message line of an MKVToolNix run.
+
+    MKVToolNix prints its errors to stdout, not stderr, so both are read.
+    """
+    lines = [
+        line.strip()
+        for line in re.split(r"[\r\n]+", f"{result.stdout or ''}\n{result.stderr or ''}")
+        if line.strip()
+    ]
+    return lines[-1] if lines else default
+
+
 def load_mkv_info(mkv_path: Path) -> dict:
     result = run_tool(["mkvmerge", "-J", str(mkv_path)])
     if result.returncode > 1 or not result.stdout.strip():
-        detail = (result.stderr or result.stdout or "mkvmerge -J failed").strip()
-        raise RuntimeError(detail.splitlines()[-1])
+        raise RuntimeError(tool_error(result, "mkvmerge -J failed"))
     try:
-        return json.loads(result.stdout)
+        info = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"could not parse mkvmerge JSON ({exc})") from exc
+    # mkvmerge -J exits 0 for a file it does not recognize at all.
+    errors = [str(item) for item in info.get("errors") or []]
+    container = info.get("container") or {}
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    if not container.get("recognized", True) or not container.get("supported", True):
+        raise RuntimeError("mkvmerge does not recognize this file as a supported container")
+    return info
 
 
 def container_title(info: dict) -> str:
@@ -524,15 +601,49 @@ def track_name(track: dict) -> str:
     return name if isinstance(name, str) else ""
 
 
+def track_label(track: dict) -> str:
+    props = track.get("properties") or {}
+    label = f"Track {track.get('id')}"
+    name = props.get("track_name") or ""
+    if name:
+        label += f" – {name}"
+    return label + f" [{props.get('language') or 'und'}]"
+
+
 def extract_attachment(mkv_path: Path, attachment_id: int, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     result = run_tool(
         ["mkvextract", "attachments", str(mkv_path), f"{attachment_id}:{dest}"]
     )
     if result.returncode > 1 or not dest.is_file():
-        detail = (result.stderr or "mkvextract failed").strip().splitlines()
-        message = detail[-1] if detail else "mkvextract failed"
-        raise RuntimeError(message)
+        raise RuntimeError(tool_error(result, "mkvextract failed"))
+
+
+def extract_fonts(mkv_path: Path, attachments: list[dict], work: Path) -> dict[int, Path | str]:
+    """Extract font attachments. Returns attachment ID -> file, or -> error text.
+
+    One mkvextract call handles all of them. If that call fails, each
+    attachment is retried on its own, so one bad attachment only affects
+    itself.
+    """
+    dests = {int(item["id"]): work / f"att_{item['id']}" for item in attachments}
+    if not dests:
+        return {}
+    work.mkdir(parents=True, exist_ok=True)
+    result = run_tool(
+        ["mkvextract", "attachments", str(mkv_path)]
+        + [f"{attachment_id}:{dest}" for attachment_id, dest in dests.items()]
+    )
+    if result.returncode <= 1 and all(dest.is_file() for dest in dests.values()):
+        return dict(dests)
+    extracted: dict[int, Path | str] = {}
+    for attachment_id, dest in dests.items():
+        try:
+            extract_attachment(mkv_path, attachment_id, dest)
+            extracted[attachment_id] = dest
+        except RuntimeError as exc:
+            extracted[attachment_id] = short_error(exc)
+    return extracted
 
 
 def inspect_font(attachment: dict, order: int, dest: Path) -> FontInfo:
@@ -552,18 +663,23 @@ def inspect_font(attachment: dict, order: int, dest: Path) -> FontInfo:
         info.problem = short_error(exc)
         return info
     info.names = read.names
+    info.display_names = read.display_names
     info.partial_error = read.partial_error
     return info
 
 
 def print_plan(
-    ass_count: int,
+    track_report: list[tuple[str, int | None]],
     requested: list[str],
     other_count: int,
     plan: FontPlan,
     note: str | None = None,
+    internal_names: dict[int, list[str]] | None = None,
 ) -> None:
-    print(f"  ASS/SSA tracks: {ass_count}")
+    """Print the report. internal_names (attachment ID -> names) is for --verbose."""
+    print(f"  ASS/SSA tracks: {len(track_report)}")
+    for label, count in track_report:
+        print(f"    {label}" + ("" if count is None else f": {count} font(s) referenced"))
     print(f"  Font attachments: {len(plan.decisions)}")
     if other_count:
         print(f"  Preserving {other_count} non-font attachment(s).")
@@ -577,6 +693,9 @@ def print_plan(
     for decision in plan.decisions:
         label = "KEEP  " if decision.action == "keep" else "REMOVE"
         print(f"  {label} {decision.attachment_id} {decision.file_name} - {decision.reason}")
+        if internal_names is not None:
+            for name in sorted(internal_names.get(decision.attachment_id, []), key=str.casefold):
+                print(f"           internal name: {name}")
     for warning in plan.warnings:
         print(f"  WARNING: {warning}")
     if plan.unmatched:
@@ -592,14 +711,16 @@ def remux(
     mkv_path: Path,
     out_path: Path,
     info: dict,
-    kept_attachments: list[dict],
+    kept_attachment_ids: list[int],
 ) -> None:
-    """Rebuild the MKV without the dropped fonts.
+    """Rebuild the MKV, copying only the kept attachments.
 
-    Title and track names are passed through explicitly, including blanks, so
-    an empty title is not replaced by the output file name and blank track
-    names stay blank. Chapters, defaults, and the other tracks are copied
-    with the source file.
+    Attachments are selected by ID straight from the source file, so their
+    names, MIME types, descriptions, and UIDs stay as they were. Title and
+    track names are passed through explicitly, including blanks, so an empty
+    title is not replaced by the output file name and blank track names stay
+    blank. Chapters, defaults, and the other tracks are copied with the
+    source file.
     """
     command = [
         "mkvmerge",
@@ -612,42 +733,55 @@ def remux(
         command.extend(
             ["--track-name", f"{track['id']}:{mkv_option_value(track_name(track))}"]
         )
-    command.extend(["--no-attachments", str(mkv_path)])
-    for attachment in kept_attachments:
-        description = attachment.get("description") or ""
-        if isinstance(description, str) and description:
-            command.extend(
-                ["--attachment-description", mkv_option_value(description)]
-            )
-        file_name = str(attachment.get("file_name") or "attachment")
-        command.extend(["--attachment-name", mkv_option_value(file_name)])
-        mime = attachment.get("content_type") or ""
-        if mime:
-            command.extend(["--attachment-mime-type", str(mime)])
-        command.extend(["--attach-file", str(attachment["temp_path"])])
+    if kept_attachment_ids:
+        command.extend(["--attachments", ",".join(map(str, sorted(kept_attachment_ids)))])
+    else:
+        command.append("--no-attachments")
+    command.append(str(mkv_path))
 
-    if out_path.exists():
-        out_path.unlink()
-    result = subprocess.run(command)
+    # Only a leftover from an interrupted run can be here: the caller has
+    # checked that this file was not finished before (no backup in original/).
+    out_path.unlink(missing_ok=True)
+    try:
+        # Not captured, so mkvmerge's progress and messages show live.
+        result = subprocess.run(command)
+    except BaseException:
+        # Ctrl+C: never leave a half-written file in finished/.
+        out_path.unlink(missing_ok=True)
+        raise
     if result.returncode > 1 or not out_path.is_file():
-        if out_path.exists():
-            out_path.unlink()
+        out_path.unlink(missing_ok=True)
         raise RuntimeError(f"mkvmerge failed (exit {result.returncode})")
+    if result.returncode == 1:
+        print("  mkvmerge finished with warnings (see above); the output file is complete.")
 
 
-def process_mkv(
-    mkv_path: Path,
-    original_dir: Path,
-    finished_dir: Path,
-    temp_dir: Path,
-    dry_run: bool,
-    job_index: int,
-) -> bool:
-    print(f"\nProcessing: {mkv_path.name}")
-    work = temp_dir / f"job_{job_index}"
+def move_to_failed(mkv_path: Path) -> Path:
+    """Move a file that could not be processed into failed/, created only now.
+
+    A re-run then skips it, and it is easy to tell apart from files that were
+    not processed yet. Returns the new location, or the old one if the file
+    could not be moved.
+    """
+    target = mkv_path.parent / FAILED_DIR / mkv_path.name
+    if target.exists():
+        print(f"  {FAILED_DIR}/{target.name} already exists; the file was left where it is.")
+        return mkv_path
+    try:
+        target.parent.mkdir(exist_ok=True)
+        shutil.move(str(mkv_path), str(target))
+    except OSError as exc:
+        print(f"  Could not move the file to {FAILED_DIR}/ ({short_error(exc)}); it was left where it is.")
+        return mkv_path
+    print(f"  Moved the file to {FAILED_DIR}/")
+    return target
+
+
+def process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> bool:
+    print(f"\n{'Scanning' if dry_run else 'Processing'}: {mkv_path.name}")
     try:
         work.mkdir(parents=True, exist_ok=True)
-        return _process_mkv(mkv_path, original_dir, finished_dir, work, dry_run)
+        return _process_mkv(mkv_path, work, dry_run, verbose)
     except Exception as exc:
         print(f"  Error: {short_error(exc)}")
         return False
@@ -655,13 +789,7 @@ def process_mkv(
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _process_mkv(
-    mkv_path: Path,
-    original_dir: Path,
-    finished_dir: Path,
-    work: Path,
-    dry_run: bool,
-) -> bool:
+def _process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> bool:
     info = load_mkv_info(mkv_path)
     tracks = info.get("tracks") or []
     attachments = info.get("attachments") or []
@@ -672,6 +800,7 @@ def _process_mkv(
 
     subtitle_error = None
     requested: list[str] = []
+    track_report: list[tuple[str, int | None]] = [(track_label(t), None) for t in ass_tracks]
     if ass_tracks:
         extract_cmd = ["mkvextract", "tracks", str(mkv_path)]
         ass_paths: list[Path] = []
@@ -681,38 +810,36 @@ def _process_mkv(
             ass_paths.append(dest)
         result = run_tool(extract_cmd)
         if result.returncode > 1 or any(not path.is_file() for path in ass_paths):
-            detail = (result.stderr or "mkvextract failed").strip().splitlines()
-            subtitle_error = detail[-1] if detail else "could not extract subtitles"
+            subtitle_error = tool_error(result, "could not extract subtitles")
         else:
-            for ass_path in ass_paths:
+            counts: list[tuple[str, int | None]] = []
+            for track, ass_path in zip(ass_tracks, ass_paths):
                 try:
-                    requested.extend(sorted(read_ass_font_names(ass_path)))
+                    found = read_ass_font_names(ass_path)
                 except OSError as exc:
                     subtitle_error = short_error(exc)
                     requested = []
                     break
+                requested.extend(sorted(found))
+                counts.append((track_label(track), len(found)))
+            else:
+                track_report = counts
 
     fonts: list[FontInfo] = []
+    extracted = extract_fonts(mkv_path, font_attachments, work)
     for order, attachment in enumerate(font_attachments):
-        dest = work / f"att_{attachment['id']}_{safe_filename(str(attachment.get('file_name') or 'font'))}"
-        attachment["temp_path"] = dest
-        try:
-            extract_attachment(mkv_path, int(attachment["id"]), dest)
-        except RuntimeError as exc:
+        dest = extracted[int(attachment["id"])]
+        if isinstance(dest, str):
             fonts.append(
                 FontInfo(
-                    file_name=str(attachment.get("file_name") or dest.name),
+                    file_name=str(attachment.get("file_name") or f"attachment {attachment['id']}"),
                     attachment_id=int(attachment["id"]),
                     order=order,
-                    problem=short_error(exc),
+                    problem=dest,
                 )
             )
             continue
         fonts.append(inspect_font(attachment, order, dest))
-
-    for attachment in other_attachments:
-        dest = work / f"other_{attachment['id']}_{safe_filename(str(attachment.get('file_name') or 'file'))}"
-        attachment["temp_path"] = dest
 
     keep_unused = subtitle_error is not None
     unused_reason = (
@@ -732,68 +859,80 @@ def _process_mkv(
     elif not ass_tracks and fonts:
         note = "no ASS/SSA subtitle tracks; font attachments are unused"
     print_plan(
-        len(ass_tracks),
+        track_report,
         [] if subtitle_error else requested,
         len(other_attachments),
         plan,
         note,
+        {font.attachment_id: font.display_names for font in fonts} if verbose else None,
     )
 
     if dry_run:
         print("  Dry run: no files were written or moved.")
         return True
 
+    original_dir = mkv_path.parent / ORIGINAL_DIR
+    finished_dir = mkv_path.parent / FINISHED_DIR
+    backup_path = original_dir / mkv_path.name
+    out_path = finished_dir / mkv_path.name
+    # A backup with this name means a file with this name was already
+    # processed. Never overwrite it.
+    if backup_path.exists():
+        raise RuntimeError(
+            f"{ORIGINAL_DIR}/{mkv_path.name} already exists; refusing to overwrite the backup"
+        )
     original_dir.mkdir(exist_ok=True)
     finished_dir.mkdir(exist_ok=True)
-    out_path = finished_dir / mkv_path.name
-    if plan.remove_count == 0:
-        print("  No fonts removed. Copying the file unchanged.")
-        shutil.copy2(mkv_path, out_path)
-    else:
-        print(f"  Remuxing to {out_path.name}")
-        kept_ids = {
-            decision.attachment_id
-            for decision in plan.decisions
-            if decision.action == "keep"
-        }
-        # Non-font attachments are not in the decision list, so they stay.
-        # Refuse to rewrite the file if a kept attachment was not extracted:
-        # dropping it would remove a font we meant to keep.
-        kept_attachments = []
-        missing: list[str] = []
-        for attachment in attachments:
-            if is_font_attachment(attachment) and int(attachment["id"]) not in kept_ids:
-                continue
-            if "temp_path" not in attachment or not Path(attachment["temp_path"]).is_file():
-                dest = work / (
-                    f"other_{attachment['id']}_"
-                    f"{safe_filename(str(attachment.get('file_name') or 'file'))}"
-                )
-                attachment["temp_path"] = dest
-                try:
-                    extract_attachment(mkv_path, int(attachment["id"]), dest)
-                except RuntimeError as exc:
-                    missing.append(f"{attachment.get('file_name')} ({exc})")
-                    continue
-            if not Path(attachment["temp_path"]).is_file():
-                missing.append(str(attachment.get("file_name") or attachment["id"]))
-                continue
-            kept_attachments.append(attachment)
-        if missing:
-            raise RuntimeError(
-                "refusing to rewrite; could not extract attachments that must be kept: "
-                + "; ".join(missing)
-            )
-        remux(mkv_path, out_path, info, kept_attachments)
-    shutil.move(str(mkv_path), str(original_dir / mkv_path.name))
-    print(f"  Moved the original to {original_dir.name}/")
+
+    # Always remux, even when no font is removed: finished/ then holds the
+    # whole batch, and a remux also refreshes the track statistics tags.
+    # Non-font attachments are not in the decision list, so they stay.
+    kept_ids = [
+        decision.attachment_id for decision in plan.decisions if decision.action == "keep"
+    ] + [int(attachment["id"]) for attachment in other_attachments]
+    print(f"  Remuxing to {FINISHED_DIR}/{out_path.name}")
+    remux(mkv_path, out_path, info, kept_ids)
+    shutil.move(str(mkv_path), str(backup_path))
+    print(f"  Moved the original to {ORIGINAL_DIR}/")
     return True
+
+
+def collect_mkv_files(paths: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Return (MKV files to process, paths that do not exist)."""
+    files: list[Path] = []
+    not_found: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            files.extend(
+                sorted(
+                    (item for item in path.iterdir()
+                     if item.is_file() and item.suffix.lower() == ".mkv"),
+                    key=lambda item: item.name.casefold(),
+                )
+            )
+        elif path.is_file():
+            if path.suffix.lower() != ".mkv":
+                print(f"Warning: {path.name} does not have an .mkv extension; processing it anyway.")
+            files.append(path)
+        else:
+            not_found.append(path)
+
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for path in files:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique, not_found
 
 
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
-            sys.stdout.reconfigure(line_buffering=True)
+            # Line buffering keeps this output in order with mkvmerge's when
+            # piped to a log; "replace" avoids crashes on non-UTF-8 consoles.
+            sys.stdout.reconfigure(line_buffering=True, errors="replace")
         except (OSError, ValueError):
             pass
     args = parse_args(argv)
@@ -807,39 +946,38 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: missing required tool(s): " + ", ".join(missing))
         return 1
 
-    root = Path.cwd()
-    mkv_files = sorted(
-        path for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".mkv"
-    )
+    mkv_files, not_found = collect_mkv_files(args.paths)
+    for path in not_found:
+        print(f"Error: not found: {path}")
     if not mkv_files:
-        print("No MKV files found in the current directory.")
-        return 0
+        print("No MKV files found.")
+        return 1 if not_found else 0
 
-    original_dir = root / "original"
-    finished_dir = root / "finished"
-    temp_dir = root / "temp_subs_fonts"
-    temp_dir.mkdir(exist_ok=True)
-    failed = False
-    try:
+    failed: list[Path] = []
+    # Scratch files go to the system temp folder and are removed even after
+    # an error or Ctrl+C.
+    with tempfile.TemporaryDirectory(prefix="subtitle_fonts_") as temp_dir:
         for job_index, mkv_path in enumerate(mkv_files):
-            if not process_mkv(
-                mkv_path, original_dir, finished_dir, temp_dir, args.dry_run, job_index
-            ):
-                failed = True
-    finally:
-        # Remove the scratch folder only when it is empty, so a directory the
-        # user already used for something else is left alone.
-        try:
-            temp_dir.rmdir()
-        except OSError:
-            pass
+            work = Path(temp_dir) / f"job_{job_index}"
+            if not process_mkv(mkv_path, work, args.dry_run, args.verbose):
+                failed.append(mkv_path if args.dry_run else move_to_failed(mkv_path))
 
+    done = len(mkv_files) - len(failed)
+    print(f"\n{'Scanned' if args.dry_run else 'Processed'} {done} of {len(mkv_files)} file(s).")
     if failed:
-        print("\nFinished with errors.")
+        print("Failed:")
+        for path in failed:
+            print(f"  {path}")
         return 1
-    print("\nAll tasks completed.")
+    if not_found:
+        return 1
+    print("All tasks completed.")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted. Files not processed yet are still in place; run again to continue.")
+        sys.exit(130)
