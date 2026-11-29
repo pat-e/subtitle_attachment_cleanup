@@ -111,6 +111,16 @@ With `--verbose` or `--scan`, each font line is followed by the internal names r
 3. Check `failed/`, if it was created, and the summary at the end of the run.
 4. Optionally run `--dry-run` on a file in `finished/` to verify the result.
 
+## Legacy version
+
+[`legacy/subtitle_fonts_cleaner_old.py`](legacy/subtitle_fonts_cleaner_old.py) is kept in this repository as a legacy fallback (the version before `1c52d77`). It is no longer actively maintained; use `subtitle_fonts_cleaner.py` for normal runs.
+
+Notable differences in the legacy script:
+
+- Processes only `.mkv` files in the current directory and supports only `--dry-run` (no path arguments, `--verbose`, or `--scan`).
+- Copies a file unchanged instead of remuxing when no font is removed, and re-attaches kept files via `--attach-file` instead of preserving them by attachment ID.
+- Uses a local `temp_subs_fonts/` scratch folder instead of the system temp folder, and does not move failed files into `failed/`.
+
 ## License
 
 MIT License. See the [LICENSE](LICENSE) file for more details.
