@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -89,7 +90,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Also list the internal names read from each embedded font.",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help=(
+            "Report only, with the internal names of each font: the same as "
+            "--dry-run --verbose. Add a file name to scan just that file, "
+            "e.g. --scan movie.mkv."
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.scan:
+        args.dry_run = True
+        args.verbose = True
+    return args
 
 
 def normalize_font_key(name: str) -> str:
@@ -559,6 +573,15 @@ def run_tool(command: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def tool_failed(result: subprocess.CompletedProcess) -> bool:
+    """MKVToolNix exits 0 on success and 1 on warnings (output is fine).
+
+    Anything else failed: 2 is an error, and a negative code means the tool
+    was killed by a signal (out of memory, a closed output pipe, ...).
+    """
+    return result.returncode not in (0, 1)
+
+
 def tool_error(result: subprocess.CompletedProcess[str], default: str) -> str:
     """The last message line of an MKVToolNix run.
 
@@ -574,7 +597,7 @@ def tool_error(result: subprocess.CompletedProcess[str], default: str) -> str:
 
 def load_mkv_info(mkv_path: Path) -> dict:
     result = run_tool(["mkvmerge", "-J", str(mkv_path)])
-    if result.returncode > 1 or not result.stdout.strip():
+    if tool_failed(result) or not result.stdout.strip():
         raise RuntimeError(tool_error(result, "mkvmerge -J failed"))
     try:
         info = json.loads(result.stdout)
@@ -615,7 +638,7 @@ def extract_attachment(mkv_path: Path, attachment_id: int, dest: Path) -> None:
     result = run_tool(
         ["mkvextract", "attachments", str(mkv_path), f"{attachment_id}:{dest}"]
     )
-    if result.returncode > 1 or not dest.is_file():
+    if tool_failed(result) or not dest.is_file():
         raise RuntimeError(tool_error(result, "mkvextract failed"))
 
 
@@ -634,7 +657,7 @@ def extract_fonts(mkv_path: Path, attachments: list[dict], work: Path) -> dict[i
         ["mkvextract", "attachments", str(mkv_path)]
         + [f"{attachment_id}:{dest}" for attachment_id, dest in dests.items()]
     )
-    if result.returncode <= 1 and all(dest.is_file() for dest in dests.values()):
+    if not tool_failed(result) and all(dest.is_file() for dest in dests.values()):
         return dict(dests)
     extracted: dict[int, Path | str] = {}
     for attachment_id, dest in dests.items():
@@ -749,7 +772,7 @@ def remux(
         # Ctrl+C: never leave a half-written file in finished/.
         out_path.unlink(missing_ok=True)
         raise
-    if result.returncode > 1 or not out_path.is_file():
+    if tool_failed(result) or not out_path.is_file():
         out_path.unlink(missing_ok=True)
         raise RuntimeError(f"mkvmerge failed (exit {result.returncode})")
     if result.returncode == 1:
@@ -782,6 +805,10 @@ def process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> boo
     try:
         work.mkdir(parents=True, exist_ok=True)
         return _process_mkv(mkv_path, work, dry_run, verbose)
+    except BrokenPipeError:
+        # The output went away (e.g. "| less" was closed). That is not a
+        # problem with this file, so stop the run instead of marking it failed.
+        raise
     except Exception as exc:
         print(f"  Error: {short_error(exc)}")
         return False
@@ -809,7 +836,7 @@ def _process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> bo
             extract_cmd.append(f"{track['id']}:{dest}")
             ass_paths.append(dest)
         result = run_tool(extract_cmd)
-        if result.returncode > 1 or any(not path.is_file() for path in ass_paths):
+        if tool_failed(result) or any(not path.is_file() for path in ass_paths):
             subtitle_error = tool_error(result, "could not extract subtitles")
         else:
             counts: list[tuple[str, int | None]] = []
@@ -981,3 +1008,8 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nInterrupted. Files not processed yet are still in place; run again to continue.")
         sys.exit(130)
+    except BrokenPipeError:
+        # Output closed early: stop quietly. Point stdout at devnull so the
+        # final flush at exit does not raise again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

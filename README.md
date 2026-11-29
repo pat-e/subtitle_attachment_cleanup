@@ -48,7 +48,7 @@ python subtitle_fonts_cleaner.py --help
 python subtitle_fonts_cleaner.py --dry-run
 python subtitle_fonts_cleaner.py
 python subtitle_fonts_cleaner.py "Episode 01.mkv" /path/to/season2/
-python subtitle_fonts_cleaner.py --dry-run --verbose "Episode 01.mkv"
+python subtitle_fonts_cleaner.py --scan "Episode 01.mkv"
 ```
 
 | Option | Description |
@@ -56,6 +56,7 @@ python subtitle_fonts_cleaner.py --dry-run --verbose "Episode 01.mkv"
 | `PATH ...` | MKV files or folders to process. Default: the current folder. Folders are not searched recursively. |
 | `-n`, `--dry-run` | Print `KEEP` or `REMOVE` for every font attachment, with the reason, and list every requested font that matched nothing. Nothing is written or moved, and no folders are created. |
 | `-v`, `--verbose` | Also list the internal names read from each embedded font. |
+| `--scan` | Report only, with the internal names of each font. The same as `--dry-run --verbose`, and the replacement for the old `subtitle_fonts_scanner.py`. Add a file name to scan just that file: `--scan movie.mkv`. |
 | `-h`, `--help` | Print the usage text and exit. |
 
 The script exits with code `1` if any file failed, so it can be used from other scripts.
@@ -96,7 +97,7 @@ Scanning: Example Episode 01.mkv
   Dry run: no files were written or moved.
 ```
 
-With `--verbose`, each font line is followed by the internal names read from that file:
+With `--verbose` or `--scan`, each font line is followed by the internal names read from that file:
 
 ```text
   REMOVE 5 Comic.ttf - not used by any subtitle
@@ -105,7 +106,7 @@ With `--verbose`, each font line is followed by the internal names read from tha
 
 ### Typical workflow
 
-1. Run `subtitle_fonts_cleaner.py --dry-run` in the episode folder to see which fonts would be kept or removed. Add `--verbose` and a file name for a closer look at one file.
+1. Run `subtitle_fonts_cleaner.py --dry-run` in the episode folder to see which fonts would be kept or removed. Use `--scan` with a file name for a closer look at one file.
 2. Run `subtitle_fonts_cleaner.py` to process every MKV in the folder.
 3. Check `failed/`, if it was created, and the summary at the end of the run.
 4. Optionally run `--dry-run` on a file in `finished/` to verify the result.
