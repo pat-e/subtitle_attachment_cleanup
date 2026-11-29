@@ -635,6 +635,7 @@ def track_label(track: dict) -> str:
 
 def extract_attachment(mkv_path: Path, attachment_id: int, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.unlink(missing_ok=True)
     result = run_tool(
         ["mkvextract", "attachments", str(mkv_path), f"{attachment_id}:{dest}"]
     )
@@ -645,19 +646,22 @@ def extract_attachment(mkv_path: Path, attachment_id: int, dest: Path) -> None:
 def extract_fonts(mkv_path: Path, attachments: list[dict], work: Path) -> dict[int, Path | str]:
     """Extract font attachments. Returns attachment ID -> file, or -> error text.
 
-    One mkvextract call handles all of them. If that call fails, each
-    attachment is retried on its own, so one bad attachment only affects
-    itself.
+    One mkvextract call handles all of them. If that call fails (including an
+    OS command-line length error with many fonts), each attachment is retried
+    on its own, so one bad attachment only affects itself.
     """
     dests = {int(item["id"]): work / f"att_{item['id']}" for item in attachments}
     if not dests:
         return {}
     work.mkdir(parents=True, exist_ok=True)
-    result = run_tool(
-        ["mkvextract", "attachments", str(mkv_path)]
-        + [f"{attachment_id}:{dest}" for attachment_id, dest in dests.items()]
-    )
-    if not tool_failed(result) and all(dest.is_file() for dest in dests.values()):
+    try:
+        result: subprocess.CompletedProcess[str] | None = run_tool(
+            ["mkvextract", "attachments", str(mkv_path)]
+            + [f"{attachment_id}:{dest}" for attachment_id, dest in dests.items()]
+        )
+    except OSError:
+        result = None
+    if result is not None and not tool_failed(result) and all(dest.is_file() for dest in dests.values()):
         return dict(dests)
     extracted: dict[int, Path | str] = {}
     for attachment_id, dest in dests.items():
