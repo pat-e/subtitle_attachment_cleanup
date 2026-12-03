@@ -51,6 +51,7 @@ FINISHED_DIR = "finished"
 FAILED_DIR = "failed"
 LOGS_DIR = "logs"
 SCAN_RESULTS_DIR = "scan_results"
+REQUIRED_TOOLS = ("mkvmerge", "mkvextract")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -107,6 +108,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "scan_results/. Add a file name to scan just that file, "
             "e.g. --scan movie.mkv."
         ),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check required tools (mkvmerge, mkvextract) and fonttools, then exit. Does not process any files.",
     )
     args = parser.parse_args(argv)
     if args.scan:
@@ -1338,6 +1344,50 @@ def collect_mkv_files(paths: list[Path]) -> tuple[list[Path], list[Path]]:
     return unique, not_found
 
 
+def check_tools(report_only: bool = False) -> int:
+    """Verify MKVToolNix tools and fonttools are installed.
+
+    With report_only=True (--check), prints an OK/MISSING line for every
+    dependency and returns 0 when all are available or 1 otherwise.
+    """
+    missing_tools = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
+    has_fonttools = TTFont is not None and TTCollection is not None
+
+    if not report_only:
+        failed = False
+        if not has_fonttools:
+            print("Error: 'fonttools' is required to read font names.")
+            print("Install it with: pip install fonttools")
+            print("On Arch Linux: sudo pacman -S python-fonttools")
+            failed = True
+        if missing_tools:
+            print("Error: missing required tool(s): " + ", ".join(missing_tools))
+            failed = True
+        return 1 if failed else 0
+
+    print("Tool check (no files processed)")
+    for tool in REQUIRED_TOOLS:
+        state = "OK" if tool not in missing_tools else "MISSING"
+        print(f"  {state:7} {tool}")
+    if missing_tools:
+        print("          Install MKVToolNix (Arch: sudo pacman -S mkvtoolnix-cli; Debian/Ubuntu: sudo apt install mkvtoolnix)")
+    if has_fonttools:
+        print("  OK      fonttools (Python package)")
+    else:
+        print("  MISSING fonttools (Python package)")
+        print("          Arch: sudo pacman -S python-fonttools")
+        print("          Else: pip install fonttools")
+
+    missing_all = list(missing_tools)
+    if not has_fonttools:
+        missing_all.append("fonttools")
+    if missing_all:
+        print(f"Missing required dependencies: {', '.join(missing_all)}")
+        return 1
+    print("All required tools are available.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -1347,14 +1397,9 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError):
             pass
     args = parse_args(argv)
-    if TTFont is None or TTCollection is None:
-        print("Error: 'fonttools' is required to read font names.")
-        print("Install it with: pip install fonttools")
-        print("On Arch Linux: sudo pacman -S python-fonttools")
-        return 1
-    missing = [tool for tool in ("mkvmerge", "mkvextract") if shutil.which(tool) is None]
-    if missing:
-        print("Error: missing required tool(s): " + ", ".join(missing))
+    if args.check:
+        return check_tools(report_only=True)
+    if check_tools(report_only=False) != 0:
         return 1
 
     mkv_files, not_found = collect_mkv_files(args.paths)

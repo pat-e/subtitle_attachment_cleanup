@@ -46,6 +46,7 @@ Run the script from the directory that contains the `.mkv` files, or pass files 
 
 ```bash
 python subtitle_fonts_cleaner.py --help
+python subtitle_fonts_cleaner.py --check
 python subtitle_fonts_cleaner.py --dry-run
 python subtitle_fonts_cleaner.py
 python subtitle_fonts_cleaner.py "Episode 01.mkv" /path/to/season2/
@@ -58,6 +59,7 @@ python subtitle_fonts_cleaner.py --scan "Episode 01.mkv"
 | `-n`, `--dry-run` | Print `KEEP` or `REMOVE` for every font attachment, with the reason, and list every requested font that matched nothing. Nothing is written or moved, and no folders are created. |
 | `-v`, `--verbose` | Also list the internal names read from each embedded font. |
 | `--scan` | Report only, with the internal names of each font (like `--dry-run --verbose`), and save a `.txt` report for each scanned file in `scan_results/` next to the MKV so you can look up missing fonts later without keeping the terminal open. Add a file name to scan just that file: `--scan movie.mkv`. |
+| `--check` | Check that required tools (`mkvmerge`, `mkvextract`) and `fonttools` are installed, then exit without processing any files. |
 | `-h`, `--help` | Print the usage text and exit. |
 
 The script exits with code `1` if any file failed, so it can be used from other scripts.
