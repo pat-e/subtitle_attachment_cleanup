@@ -16,6 +16,7 @@ When you remove unwanted subtitle streams (like foreign languages) from an MKV u
 - Leaves tracks, default flags, chapters, the title, and track names unchanged, including an empty title and blank track names.
 - Remuxes every file into `finished/` and moves the original to `original/`, even when no font is removed. `finished/` then holds the whole batch, and the remux also refreshes the track statistics tags (for example the element count MediaInfo shows).
 - Moves a file that cannot be processed into `failed/` and continues with the next one.
+- Writes one per-file processing log into `logs/` (`<filename stem>.log`) with timestamps, the font report, `mkvmerge` output, and final status/runtime.
 
 ## Prerequisites
 
@@ -56,7 +57,7 @@ python subtitle_fonts_cleaner.py --scan "Episode 01.mkv"
 | `PATH ...` | MKV files or folders to process. Default: the current folder. Folders are not searched recursively. |
 | `-n`, `--dry-run` | Print `KEEP` or `REMOVE` for every font attachment, with the reason, and list every requested font that matched nothing. Nothing is written or moved, and no folders are created. |
 | `-v`, `--verbose` | Also list the internal names read from each embedded font. |
-| `--scan` | Report only, with the internal names of each font. The same as `--dry-run --verbose`, and the replacement for the old `subtitle_fonts_scanner.py`. Add a file name to scan just that file: `--scan movie.mkv`. |
+| `--scan` | Report only, with the internal names of each font (like `--dry-run --verbose`), and save a `.txt` report for each scanned file in `scan_results/` next to the MKV so you can look up missing fonts later without keeping the terminal open. Add a file name to scan just that file: `--scan movie.mkv`. |
 | `-h`, `--help` | Print the usage text and exit. |
 
 The script exits with code `1` if any file failed, so it can be used from other scripts.
@@ -67,7 +68,9 @@ A real run creates these folders next to the processed `.mkv` files:
 
 - `original/` — the unmodified `.mkv` files, moved here after a successful clean.
 - `finished/` — the cleaned `.mkv` files: the original tracks, chapters, and non-font attachments, plus only the fonts the subtitles use.
-- `failed/` — only created when a file could not be processed. The file is moved here unmodified; the error is printed for that file and the summary at the end lists every failed file.
+- `logs/` — one `.log` file per processed `.mkv` (`<filename stem>.log`), containing timestamps, the font keep/remove report, `mkvmerge` output (warnings, errors, and summary), and final status/runtime. Not created during `--dry-run` or `--scan`.
+- `failed/` — only created when a file could not be processed. The file is moved here unmodified; the error is printed for that file (and recorded in its log under `logs/`) and the summary at the end lists every failed file.
+- `scan_results/` — only created by `--scan`. Holds one `<filename stem>.txt` report per scanned MKV (with internal font names and any missing fonts) without modifying or moving the MKVs. `--dry-run` still creates no folders or files at all.
 
 Scratch files (extracted subtitles and fonts) go to the system temp folder and are removed automatically.
 
@@ -106,9 +109,9 @@ With `--verbose` or `--scan`, each font line is followed by the internal names r
 
 ### Typical workflow
 
-1. Run `subtitle_fonts_cleaner.py --dry-run` in the episode folder to see which fonts would be kept or removed. Use `--scan` with a file name for a closer look at one file.
+1. Run `subtitle_fonts_cleaner.py --dry-run` in the episode folder to preview changes without writing anything, or use `--scan` (optionally with a file name) to also save `.txt` font reports in `scan_results/`.
 2. Run `subtitle_fonts_cleaner.py` to process every MKV in the folder.
-3. Check `failed/`, if it was created, and the summary at the end of the run.
+3. Check `logs/` for per-file details and `failed/`, if it was created, along with the summary at the end of the run.
 4. Optionally run `--dry-run` on a file in `finished/` to verify the result.
 
 ## Legacy version
@@ -119,7 +122,7 @@ Notable differences in the legacy script:
 
 - Processes only `.mkv` files in the current directory and supports only `--dry-run` (no path arguments, `--verbose`, or `--scan`).
 - Copies a file unchanged instead of remuxing when no font is removed, and re-attaches kept files via `--attach-file` instead of preserving them by attachment ID.
-- Uses a local `temp_subs_fonts/` scratch folder instead of the system temp folder, and does not move failed files into `failed/`.
+- Uses a local `temp_subs_fonts/` scratch folder instead of the system temp folder, does not write per-file logs to `logs/`, and does not move failed files into `failed/`.
 
 ## License
 

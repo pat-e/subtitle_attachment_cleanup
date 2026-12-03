@@ -8,22 +8,27 @@ face in a .ttf, .otf, or .ttc, including variable-font named instances.
 Every file is remuxed into finished/, even when no font is removed, and the
 original moves into original/. A file that cannot be processed moves into
 failed/, so a re-run after an interrupted batch continues with the rest.
---dry-run only prints the report.
+One log per file is written to logs/. --dry-run only prints the report;
+--scan also saves a per-file .txt report in scan_results/.
 """
 
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 try:
     from fontTools.ttLib import TTCollection, TTFont
@@ -39,10 +44,13 @@ _FN_TAG = re.compile(r"\\fn([^\\}]+)")
 _OVERRIDE_BLOCK = re.compile(r"\{([^}]*)\}")
 _STYLE_SECTIONS = {"[v4+ styles]", "[v4 styles]", "[v4++ styles]"}
 _DISPLAY_NAME_IDS = (1, 4, 16)
+_PROGRESS_LINE = re.compile(r"^[\w\s]+:\s*\d+%$")
 
 ORIGINAL_DIR = "original"
 FINISHED_DIR = "finished"
 FAILED_DIR = "failed"
+LOGS_DIR = "logs"
+SCAN_RESULTS_DIR = "scan_results"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -58,9 +66,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "\n"
             "Every file is remuxed into finished/, even when no font is\n"
             "removed, and the original moves into original/. A file that\n"
-            "cannot be processed moves into failed/. These folders are\n"
-            "created next to each MKV. When a font cannot be identified it\n"
-            "is kept."
+            "cannot be processed moves into failed/. One log per file is\n"
+            "written to logs/. These folders are created next to each MKV.\n"
+            "When a font cannot be identified it is kept."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -94,8 +102,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--scan",
         action="store_true",
         help=(
-            "Report only, with the internal names of each font: the same as "
-            "--dry-run --verbose. Add a file name to scan just that file, "
+            "Report only, with the internal names of each font (like "
+            "--dry-run --verbose), and save one .txt report per file in "
+            "scan_results/. Add a file name to scan just that file, "
             "e.g. --scan movie.mkv."
         ),
     )
@@ -734,6 +743,131 @@ def print_plan(
     print(f"  Fonts: keep {plan.keep_count}, remove {plan.remove_count}")
 
 
+class _Tee:
+    """Mirror writes to the console and a per-file log at the same time."""
+
+    def __init__(self, console: TextIO, log: TextIO) -> None:
+        self.console = console
+        self.log = log
+        self.console_broken = False
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self.console, "encoding", "utf-8")
+
+    @property
+    def errors(self) -> str | None:
+        return getattr(self.console, "errors", "replace")
+
+    def write(self, data: str) -> int:
+        self.write_log(data)
+        self.write_console(data)
+        return len(data)
+
+    def write_log(self, data: str) -> None:
+        try:
+            self.log.write(data)
+        except OSError:
+            pass
+
+    def write_console(self, data: str) -> None:
+        if self.console_broken:
+            return
+        try:
+            self.console.write(data)
+        except BrokenPipeError:
+            self.console_broken = True
+            raise
+
+    def flush_console(self) -> None:
+        if self.console_broken:
+            return
+        try:
+            self.console.flush()
+        except BrokenPipeError:
+            self.console_broken = True
+            raise
+
+    def flush(self) -> None:
+        try:
+            self.log.flush()
+        except OSError:
+            pass
+        self.flush_console()
+
+    def isatty(self) -> bool:
+        return self.console.isatty()
+
+
+def _clean_mkvmerge_line(raw_line: str) -> str | None:
+    """Drop overwritten carriage-return progress ticks from an mkvmerge line."""
+    text = raw_line.rstrip("\r")
+    if "\r" in text:
+        parts = [part.strip() for part in text.split("\r") if part.strip()]
+        if not parts:
+            return None
+        text = parts[-1]
+    else:
+        text = text.strip()
+    if not text or _PROGRESS_LINE.match(text):
+        return None
+    return text
+
+
+def _extract_mkvmerge_log_lines(pending: str, final: bool = False) -> tuple[list[str], str]:
+    """Split streamed mkvmerge output into clean log lines."""
+    lines: list[str] = []
+    while "\n" in pending:
+        raw_line, pending = pending.split("\n", 1)
+        line = _clean_mkvmerge_line(raw_line)
+        if line:
+            lines.append(line)
+    if final and pending:
+        line = _clean_mkvmerge_line(pending)
+        if line:
+            lines.append(line)
+        pending = ""
+    return lines, pending
+
+
+def choose_output_path(
+    mkv_path: Path,
+    subdir: str,
+    suffix: str,
+    used_paths: set[Path],
+) -> Path:
+    """Return a per-file output path under <subdir>/ next to mkv_path.
+
+    Uses <stem><suffix> by default. If another file in the same run already
+    claimed that path (for example movie.mkv and movie.MKV on Linux), falls
+    back to <name><suffix> so neither file overwrites the other.
+    """
+    out_dir = mkv_path.parent / subdir
+    for candidate in (out_dir / f"{mkv_path.stem}{suffix}", out_dir / f"{mkv_path.name}{suffix}"):
+        resolved = candidate.resolve()
+        if resolved not in used_paths:
+            used_paths.add(resolved)
+            return candidate
+    index = 2
+    while True:
+        candidate = out_dir / f"{mkv_path.name}.{index}{suffix}"
+        resolved = candidate.resolve()
+        if resolved not in used_paths:
+            used_paths.add(resolved)
+            return candidate
+        index += 1
+
+
+def choose_log_path(mkv_path: Path, used_logs: set[Path]) -> Path:
+    """Return the per-file log path under logs/ next to mkv_path."""
+    return choose_output_path(mkv_path, LOGS_DIR, ".log", used_logs)
+
+
+def choose_scan_result_path(mkv_path: Path, used_results: set[Path]) -> Path:
+    """Return the per-file scan report path under scan_results/ next to mkv_path."""
+    return choose_output_path(mkv_path, SCAN_RESULTS_DIR, ".txt", used_results)
+
+
 def remux(
     mkv_path: Path,
     out_path: Path,
@@ -766,20 +900,86 @@ def remux(
         command.append("--no-attachments")
     command.append(str(mkv_path))
 
+    tee = sys.stdout if isinstance(sys.stdout, _Tee) else None
+    if tee is not None:
+        tee.write_log(f"  mkvmerge: {shlex.join(command)}\n")
+
+    def emit_console(chunk: str) -> None:
+        if tee is not None:
+            tee.write_console(chunk)
+            tee.flush_console()
+        else:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+
+    def emit_log_lines(lines: list[str]) -> None:
+        if tee is not None:
+            for line in lines:
+                tee.write_log(f"  [mkvmerge] {line}\n")
+
     # Only a leftover from an interrupted run can be here: the caller has
     # checked that this file was not finished before (no backup in original/).
     out_path.unlink(missing_ok=True)
+    proc = None
     try:
-        # Not captured, so mkvmerge's progress and messages show live.
-        result = subprocess.run(command)
+        # Stream live to the console (keeping progress updates) while recording
+        # clean non-progress lines to the per-file log.
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        assert proc.stdout is not None
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending = ""
+        last_char = "\n"
+        while True:
+            raw = proc.stdout.read(4096)
+            if not raw:
+                break
+            chunk = decoder.decode(raw, final=False)
+            if chunk:
+                emit_console(chunk)
+                last_char = chunk[-1]
+                lines, pending = _extract_mkvmerge_log_lines(pending + chunk)
+                emit_log_lines(lines)
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            emit_console(tail)
+            last_char = tail[-1]
+            pending += tail
+        if last_char != "\n":
+            emit_console("\n")
+        lines, _ = _extract_mkvmerge_log_lines(pending, final=True)
+        emit_log_lines(lines)
+        proc.stdout.close()
+        returncode = proc.wait()
     except BaseException:
-        # Ctrl+C: never leave a half-written file in finished/.
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait()
+                    except OSError:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        # Ctrl+C or closed pipe: never leave a half-written file in finished/.
         out_path.unlink(missing_ok=True)
         raise
+    result = subprocess.CompletedProcess(command, returncode)
     if tool_failed(result) or not out_path.is_file():
         out_path.unlink(missing_ok=True)
-        raise RuntimeError(f"mkvmerge failed (exit {result.returncode})")
-    if result.returncode == 1:
+        raise RuntimeError(f"mkvmerge failed (exit {returncode})")
+    if returncode == 1:
         print("  mkvmerge finished with warnings (see above); the output file is complete.")
 
 
@@ -804,11 +1004,23 @@ def move_to_failed(mkv_path: Path) -> Path:
     return target
 
 
-def process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> bool:
-    print(f"\n{'Scanning' if dry_run else 'Processing'}: {mkv_path.name}")
+def process_mkv(
+    mkv_path: Path,
+    work: Path,
+    dry_run: bool,
+    verbose: bool,
+    output_label: tuple[str, str] | None = None,
+    scan: bool = False,
+) -> bool:
+    if output_label is None:
+        print(f"\n{'Scanning' if dry_run else 'Processing'}: {mkv_path.name}")
+    else:
+        field_name, field_value = output_label
+        print(f"{'Scanning' if dry_run else 'Processing'}: {mkv_path.name}")
+        print(f"  {field_name}: {field_value}")
     try:
         work.mkdir(parents=True, exist_ok=True)
-        return _process_mkv(mkv_path, work, dry_run, verbose)
+        return _process_mkv(mkv_path, work, dry_run, verbose, scan=scan)
     except BrokenPipeError:
         # The output went away (e.g. "| less" was closed). That is not a
         # problem with this file, so stop the run instead of marking it failed.
@@ -820,7 +1032,172 @@ def process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> boo
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> bool:
+def scan_with_results(
+    mkv_path: Path,
+    work: Path,
+    used_results: set[Path],
+) -> bool:
+    """Scan one MKV with --scan and save its report to scan_results/<stem>.txt."""
+    result_path = choose_scan_result_path(mkv_path, used_results)
+    console_out, console_err = sys.stdout, sys.stderr
+    started = datetime.now()
+
+    try:
+        result_path.parent.mkdir(exist_ok=True)
+        result_handle = result_path.open("w", encoding="utf-8", errors="replace", buffering=1)
+    except OSError as exc:
+        print(f"\nWarning: could not save scan results to {result_path} ({short_error(exc)}); printing to console only.")
+        return process_mkv(mkv_path, work, dry_run=True, verbose=True)
+
+    status = "ok"
+    ok = False
+    try:
+        with result_handle as result_file:
+            result_file.write(f"SCAN RESULTS FOR: {mkv_path.name}\n")
+            result_file.write(f"Scanned at: {started.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            result_file.write(f"Input file: {mkv_path.resolve()}\n")
+            result_file.write("-" * 80 + "\n")
+
+            tee_out = _Tee(console_out, result_file)
+            tee_err = _Tee(console_err, result_file)
+            sys.stdout = tee_out
+            sys.stderr = tee_err
+            try:
+                tee_out.write_console("\n")
+                ok = process_mkv(
+                    mkv_path,
+                    work,
+                    dry_run=True,
+                    verbose=True,
+                    output_label=("Results", f"{SCAN_RESULTS_DIR}/{result_path.name}"),
+                    scan=True,
+                )
+                if not ok:
+                    status = "failed"
+            except KeyboardInterrupt:
+                if status == "ok":
+                    status = "interrupted"
+                tee_out.write_log("Interrupted by user.\n")
+                raise
+            except BrokenPipeError:
+                if status == "ok":
+                    status = "interrupted"
+                tee_out.write_log("Stopped early: output pipe closed.\n")
+                raise
+            finally:
+                runtime = str(datetime.now() - started).split(".")[0]
+                tee_out.write_log("-" * 80 + "\n")
+                tee_out.write_log(
+                    f"FINISHED SCAN FOR: {mkv_path.name} (status: {status}, runtime: {runtime})\n"
+                )
+                try:
+                    result_file.flush()
+                except OSError:
+                    pass
+                sys.stdout = console_out
+                sys.stderr = console_err
+    except OSError as exc:
+        if isinstance(exc, BrokenPipeError):
+            raise
+        sys.stdout = console_out
+        sys.stderr = console_err
+        print(f"  Warning: could not finish writing scan results to {result_path} ({short_error(exc)})")
+        return ok
+
+    return ok
+
+
+def process_with_log(
+    mkv_path: Path,
+    work: Path,
+    verbose: bool,
+    used_logs: set[Path],
+) -> Path | None:
+    """Process one MKV while writing a per-file log into logs/.
+
+    Returns None on success, or the failed file's path (after move_to_failed)
+    when processing failed.
+    """
+    log_path = choose_log_path(mkv_path, used_logs)
+    console_out, console_err = sys.stdout, sys.stderr
+    started = datetime.now()
+
+    try:
+        log_path.parent.mkdir(exist_ok=True)
+        log_handle = log_path.open("w", encoding="utf-8", errors="replace", buffering=1)
+    except OSError as exc:
+        print(f"\nProcessing: {mkv_path.name}")
+        print(f"  Error: could not open log file {log_path} ({short_error(exc)})")
+        return move_to_failed(mkv_path)
+
+    status = "ok"
+    failed_path: Path | None = None
+    try:
+        with log_handle as log_file:
+            log_file.write(f"STARTING LOG FOR: {mkv_path.name}\n")
+            log_file.write(f"Processing started at: {started.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            log_file.write(f"Input file: {mkv_path.resolve()}\n")
+            log_file.write("-" * 80 + "\n")
+
+            tee_out = _Tee(console_out, log_file)
+            tee_err = _Tee(console_err, log_file)
+            sys.stdout = tee_out
+            sys.stderr = tee_err
+            try:
+                tee_out.write_console("\n")
+                ok = process_mkv(
+                    mkv_path,
+                    work,
+                    dry_run=False,
+                    verbose=verbose,
+                    output_label=("Log", f"{LOGS_DIR}/{log_path.name}"),
+                )
+                if not ok:
+                    status = "failed"
+                    failed_path = move_to_failed(mkv_path)
+            except KeyboardInterrupt:
+                if status == "ok":
+                    status = "interrupted"
+                tee_out.write_log("Interrupted by user. File left in place.\n")
+                raise
+            except BrokenPipeError:
+                if status == "ok":
+                    status = "interrupted"
+                tee_out.write_log("Stopped early: output pipe closed.\n")
+                raise
+            finally:
+                runtime = str(datetime.now() - started).split(".")[0]
+                tee_out.write_log("-" * 80 + "\n")
+                tee_out.write_log(
+                    f"FINISHED LOG FOR: {mkv_path.name} (status: {status}, runtime: {runtime})\n"
+                )
+                try:
+                    log_file.flush()
+                except OSError:
+                    pass
+                sys.stdout = console_out
+                sys.stderr = console_err
+    except OSError as exc:
+        if isinstance(exc, BrokenPipeError):
+            raise
+        sys.stdout = console_out
+        sys.stderr = console_err
+        print(f"\nProcessing: {mkv_path.name}")
+        print(f"  Error: could not write log file {log_path} ({short_error(exc)})")
+        if failed_path is None and status == "ok" and mkv_path.exists():
+            return move_to_failed(mkv_path)
+        return failed_path
+
+    return failed_path
+
+
+def _process_mkv(
+    mkv_path: Path,
+    work: Path,
+    dry_run: bool,
+    verbose: bool,
+    scan: bool = False,
+) -> bool:
     info = load_mkv_info(mkv_path)
     tracks = info.get("tracks") or []
     attachments = info.get("attachments") or []
@@ -899,7 +1276,10 @@ def _process_mkv(mkv_path: Path, work: Path, dry_run: bool, verbose: bool) -> bo
     )
 
     if dry_run:
-        print("  Dry run: no files were written or moved.")
+        if scan:
+            print("  Scan only: MKV was not modified or moved.")
+        else:
+            print("  Dry run: no files were written or moved.")
         return True
 
     original_dir = mkv_path.parent / ORIGINAL_DIR
@@ -985,13 +1365,22 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if not_found else 0
 
     failed: list[Path] = []
+    used_outputs: set[Path] = set()
     # Scratch files go to the system temp folder and are removed even after
     # an error or Ctrl+C.
     with tempfile.TemporaryDirectory(prefix="subtitle_fonts_") as temp_dir:
         for job_index, mkv_path in enumerate(mkv_files):
             work = Path(temp_dir) / f"job_{job_index}"
-            if not process_mkv(mkv_path, work, args.dry_run, args.verbose):
-                failed.append(mkv_path if args.dry_run else move_to_failed(mkv_path))
+            if args.scan:
+                if not scan_with_results(mkv_path, work, used_outputs):
+                    failed.append(mkv_path)
+            elif args.dry_run:
+                if not process_mkv(mkv_path, work, dry_run=True, verbose=args.verbose):
+                    failed.append(mkv_path)
+            else:
+                failed_path = process_with_log(mkv_path, work, args.verbose, used_outputs)
+                if failed_path is not None:
+                    failed.append(failed_path)
 
     done = len(mkv_files) - len(failed)
     print(f"\n{'Scanned' if args.dry_run else 'Processed'} {done} of {len(mkv_files)} file(s).")
